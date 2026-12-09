@@ -1,0 +1,29 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# Captured media & thumbnails
+*.mp4
+*.mkv
+*.gif
+*.jpg
+*.png
+.thumbs/
+
+# Runtime logs & local config
+*.log
+*.log.*
+config.toml
+
+# Bundled external tools (users supply their own FFmpeg or CI downloads/user places it)
+ffmpeg.exe
+ffprobe.exe
+
+# OS & IDE files
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
+*.swp
