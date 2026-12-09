@@ -38,8 +38,6 @@ jobs:
           New-Item -ItemType Directory -Force -Path $distDir | Out-Null
           Copy-Item "target/release/clipper-daemon.exe" -Destination $distDir
           Copy-Item "target/release/clipper-ui.exe" -Destination $distDir
-          Copy-Item "README.md" -Destination $distDir
-          Copy-Item "LICENSE" -Destination $distDir
           $zipPath = "dist/RustClip-$tag-windows-x86_64.zip"
           Compress-Archive -Path "$distDir/*" -DestinationPath $zipPath -Force
           echo "ZIP_PATH=$zipPath" >> $env:GITHUB_ENV
