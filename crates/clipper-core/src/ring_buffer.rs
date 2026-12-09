@@ -34,6 +34,7 @@ pub struct TsRingBuffer {
     chunks: VecDeque<TsChunk>,
     remainder: Vec<u8>,
     total_bytes: usize,
+    last_video_at: Option<Instant>,
 }
 
 impl TsRingBuffer {
@@ -45,6 +46,7 @@ impl TsRingBuffer {
             chunks: VecDeque::new(),
             remainder: Vec::with_capacity(TS_PACKET_SIZE),
             total_bytes: 0,
+            last_video_at: None,
         }
     }
 
@@ -75,6 +77,9 @@ impl TsRingBuffer {
         }
 
         let has_keyframe_idr = chunk_has_random_access_indicator(&aligned);
+        if chunk_has_video_pes_packet(&aligned) {
+            self.last_video_at = Some(now);
+        }
         self.total_bytes += aligned.len();
         self.chunks.push_back(TsChunk {
             data: aligned,
@@ -127,11 +132,17 @@ impl TsRingBuffer {
         }
     }
 
+    /// Returns the timestamp of the most recently received video PES packet, if any.
+    pub fn last_video_at(&self) -> Option<Instant> {
+        self.last_video_at
+    }
+
     /// Clears all buffered chunks and any unaligned trailing remainder.
     pub fn clear(&mut self) {
         self.chunks.clear();
         self.remainder.clear();
         self.total_bytes = 0;
+        self.last_video_at = None;
     }
 
     fn evict_expired_and_oversized(&mut self, now: Instant) {
@@ -205,6 +216,29 @@ fn trim_to_ram_budget(mut aligned: Vec<u8>, max_ram_bytes: usize) -> Vec<u8> {
     aligned
 }
 
+/// Returns `true` if `aligned` contains at least one MPEG-TS packet starting a video PES (`0xE0..=0xEF`).
+pub fn chunk_has_video_pes_packet(aligned: &[u8]) -> bool {
+    let (packets, _) = aligned.as_chunks::<TS_PACKET_SIZE>();
+    for pkt in packets {
+        if (pkt[1] & 0x40) == 0 {
+            continue;
+        }
+        let adapt_ctrl = (pkt[3] >> 4) & 0x03;
+        let payload_offset = match adapt_ctrl {
+            1 => 4usize,
+            3 => 5usize + usize::from(pkt[4]),
+            _ => continue,
+        };
+        if payload_offset + 4 <= TS_PACKET_SIZE
+            && pkt[payload_offset..payload_offset + 3] == [0x00, 0x00, 0x01]
+            && (0xE0..=0xEF).contains(&pkt[payload_offset + 3])
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Inspects each 188-byte TS packet for the Adaptation Field Random Access Indicator (RAI) bit.
 fn chunk_has_random_access_indicator(aligned: &[u8]) -> bool {
     let (packets, _) = aligned.as_chunks::<TS_PACKET_SIZE>();
@@ -216,6 +250,16 @@ fn chunk_has_random_access_indicator(aligned: &[u8]) -> bool {
             let adaptation_len = pkt[4];
             // Random Access Indicator is bit 6 (0x40) of byte 5 when adaptation_len >= 1.
             if adaptation_len >= 1 && (pkt[5] & 0x40) != 0 {
+                // Ignore RAI on non-video PES packets (e.g. AAC audio frames) so audio never masks missing video.
+                if adaptation_ctrl == 3 && (pkt[1] & 0x40) != 0 {
+                    let payload_offset = 5usize + usize::from(adaptation_len);
+                    if payload_offset + 4 <= TS_PACKET_SIZE
+                        && pkt[payload_offset..payload_offset + 3] == [0x00, 0x00, 0x01]
+                        && !(0xE0..=0xEF).contains(&pkt[payload_offset + 3])
+                    {
+                        continue;
+                    }
+                }
                 return true;
             }
         }
@@ -343,5 +387,43 @@ mod tests {
         assert_eq!(snap.len(), 2 * TS_PACKET_SIZE);
         assert_eq!(&snap[..TS_PACKET_SIZE], &p_kf);
         assert_eq!(&snap[TS_PACKET_SIZE..], &p_tail);
+    }
+
+    fn make_pes_rai_packet(stream_id: u8) -> [u8; TS_PACKET_SIZE] {
+        let mut pkt = [0u8; TS_PACKET_SIZE];
+        pkt[0] = TS_SYNC_BYTE;
+        pkt[1] = 0x41; // PUSI = 1
+        pkt[2] = 0x00;
+        pkt[3] = 0x30; // adaptation + payload
+        pkt[4] = 0x01; // adaptation length 1
+        pkt[5] = 0x40; // random_access_indicator = 1
+        pkt[6] = 0x00;
+        pkt[7] = 0x00;
+        pkt[8] = 0x01;
+        pkt[9] = stream_id;
+        pkt
+    }
+
+    #[test]
+    fn tracks_video_pes_timestamps_and_ignores_audio_rai_packets() {
+        let audio_pkt = make_pes_rai_packet(0xC0);
+        let video_pkt = make_pes_rai_packet(0xE0);
+
+        assert!(!chunk_has_video_pes_packet(&audio_pkt));
+        assert!(chunk_has_video_pes_packet(&video_pkt));
+
+        let mut ring = TsRingBuffer::new(30, 1024 * 1024);
+        let t0 = Instant::now();
+        ring.push_bytes_at(&audio_pkt, t0);
+        assert_eq!(ring.last_video_at(), None);
+        assert_eq!(ring.stats().keyframe_chunks, 0);
+
+        let t1 = t0 + Duration::from_secs(1);
+        ring.push_bytes_at(&video_pkt, t1);
+        assert_eq!(ring.last_video_at(), Some(t1));
+        assert_eq!(ring.stats().keyframe_chunks, 1);
+
+        ring.clear();
+        assert_eq!(ring.last_video_at(), None);
     }
 }

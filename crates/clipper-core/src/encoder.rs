@@ -85,9 +85,13 @@ impl VideoEncoder {
                 "-bufsize".into(),
                 bufsize,
                 "-g".into(),
-                gop,
+                gop.clone(),
                 "-bf".into(),
                 "0".into(),
+                "-forced_idr".into(),
+                "1".into(),
+                "-header_spacing".into(),
+                gop,
                 "-pix_fmt".into(),
                 "nv12".into(),
             ],
@@ -266,6 +270,8 @@ mod tests {
                 "-bufsize", "24000k",
                 "-g", "120",
                 "-bf", "0",
+                "-forced_idr", "1",
+                "-header_spacing", "120",
                 "-pix_fmt", "nv12",
             ]
         );

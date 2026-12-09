@@ -25,6 +25,7 @@ const MAX_STDERR_LINES: usize = 30;
 const STABLE_RUN_RESET_SECS: u64 = 10;
 const GRACEFUL_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+const VIDEO_STALL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Describes one raw `f32le` 48 kHz stereo audio pipe passed as an FFmpeg input.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,6 +84,10 @@ pub fn build_recorder_ffmpeg_args(
 
     args.extend(backend.build_ffmpeg_video_filters(encoder));
     args.extend(encoder.build_encoding_args(config.video_bitrate_kbps, config.fps));
+    args.extend([
+        "-bsf:v".to_string(),
+        "dump_extra=freq=keyframe".to_string(),
+    ]);
 
     if !audio_inputs.is_empty() {
         args.extend([
@@ -90,6 +95,7 @@ pub fn build_recorder_ffmpeg_args(
             "aac".to_string(),
             "-b:a".to_string(),
             "192k".to_string(),
+            "-shortest".to_string(),
         ]);
     }
 
@@ -292,6 +298,7 @@ fn run_supervisor_loop(
     while !shared.is_stopped() {
         let started_at = Instant::now();
         shared.clear_stderr();
+        shared.ring.lock().clear();
         let active_audio = start_configured_audio_tracks(&config);
         let audio_inputs: Vec<AudioPipeInput> =
             active_audio.iter().map(|(inp, _)| inp.clone()).collect();
@@ -373,6 +380,20 @@ fn run_supervisor_loop(
             match child.try_wait() {
                 Ok(Some(status)) => break Some(status),
                 Ok(None) => {
+                    if started_at.elapsed() >= VIDEO_STALL_TIMEOUT {
+                        let last_video = shared.ring.lock().last_video_at();
+                        if last_video
+                            .map(|t| t.elapsed() >= VIDEO_STALL_TIMEOUT)
+                            .unwrap_or(true)
+                        {
+                            tracing::warn!(
+                                uptime_secs = started_at.elapsed().as_secs_f64(),
+                                "video stream stalled (no video packets for >=5s; likely resolution change or DXGI reset); restarting ffmpeg"
+                            );
+                            terminate_child_gracefully(&mut child, &mut stdin, &mut audio_streams);
+                            break None;
+                        }
+                    }
                     if shared.wait_stop_or_timeout(POLL_INTERVAL) {
                         terminate_child_gracefully(&mut child, &mut stdin, &mut audio_streams);
                         break None;
@@ -520,6 +541,10 @@ pub fn remux_mpegts_to_mp4(
             "error",
             "-fflags",
             "+discardcorrupt",
+            "-analyzeduration",
+            "10M",
+            "-probesize",
+            "10M",
             "-i",
             "pipe:0",
             "-map",
@@ -567,6 +592,7 @@ pub fn remux_mpegts_to_mp4(
     })?;
 
     if !output.status.success() {
+        let _ = fs::remove_file(output_path);
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(ClipperError::ExternalCommand {
             program: paths.ffmpeg.display().to_string(),
@@ -579,6 +605,7 @@ pub fn remux_mpegts_to_mp4(
     }
 
     if let Err(err) = writer_res {
+        let _ = fs::remove_file(output_path);
         return Err(ClipperError::ExternalCommand {
             program: paths.ffmpeg.display().to_string(),
             message: format!("failed writing MPEG-TS bytes to ffmpeg stdin: {err}"),
@@ -590,6 +617,7 @@ pub fn remux_mpegts_to_mp4(
         source,
     })?;
     if meta.len() == 0 {
+        let _ = fs::remove_file(output_path);
         return Err(ClipperError::ProbeValidation(
             "remuxed MP4 file is empty".to_string(),
         ));
@@ -699,6 +727,24 @@ mod tests {
         assert!(args.windows(2).any(|w| w == ["-map", "1:a"]));
         assert!(args.windows(2).any(|w| w == ["-map", "2:a"]));
         assert!(args.windows(4).any(|w| w == ["-c:a", "aac", "-b:a", "192k"]));
+        assert!(args
+            .windows(2)
+            .any(|w| w == ["-bsf:v", "dump_extra=freq=keyframe"]));
+        assert!(args.iter().any(|a| a == "-shortest"));
+    }
+
+    #[test]
+    fn remux_removes_empty_output_file_on_failure() {
+        let Ok(paths) = FfmpegPaths::discover() else {
+            return;
+        };
+
+        let tmp = TempDir::new().expect("tempdir");
+        let out_mp4 = tmp.path().join("broken.mp4");
+        let err = remux_mpegts_to_mp4(&paths, &[0x47; 188 * 4], &out_mp4)
+            .expect_err("garbage TS must fail remux");
+        assert!(matches!(err, ClipperError::ExternalCommand { .. }));
+        assert!(!out_mp4.exists(), "failed remux must not leave a 0-byte file");
     }
 
     #[test]
